@@ -15,7 +15,7 @@ include = [
     "/tests/**",
     "/benches/**",
     "/schemas/README.md",
-    "/schemas/seqproc-summary-1.13.0.schema.json",
+    "/schemas/seqproc-summary-1.14.0.schema.json",
     "/Cargo.toml",
     "/Cargo.lock",
     "/README.md",

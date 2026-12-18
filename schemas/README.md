@@ -1,6 +1,6 @@
 # seqproc report schemas
 
-`seqproc-summary-1.13.0.schema.json` is the current versioned schema emitted by
+`seqproc-summary-1.14.0.schema.json` is the current versioned schema emitted by
 `seqproc run --summary`; the 1.0.0 and 1.1.0 files remain immutable for existing
 consumers. Schema versions are independent of the seqproc binary version so
 consumers can negotiate report compatibility explicitly.
@@ -73,6 +73,11 @@ enabled target features, compiler CPU target, build profile, Rust compiler
 version, CPU floor, and ANTISEQUENCE SIMD backend. This makes
 performance-affecting artifact selection part of every statistics report
 rather than external bookkeeping.
+
+Schema 1.14.0 adds the `reader` input-topology kind and the `writer`
+output-topology kind, reported when a library caller supplies an in-process
+stream through `InputSource::Reader` or `OutputTarget::Writer`. The CLI cannot
+produce either value.
 
 Additive fields require a schema minor version. Removing fields, changing their
 meaning, or changing types requires a schema major version and a new file.

@@ -5,6 +5,14 @@ All notable changes to seqproc are documented here. This project follows
 
 ## [Unreleased]
 
+- Add caller-supplied stream endpoints to the Rust API: `InputSource::Reader`
+  and `OutputTarget::Writer` (built with `InputSource::reader` and
+  `OutputTarget::writer`) let `run` read FASTQ from any `Read + Send` and write
+  each output lane to any `Write + Send`, so an embedding program can transform
+  reads without intermediate files. Both enums gain a variant, which is a
+  breaking change for exhaustive matches. Summary schema 1.14.0 adds the
+  matching `reader` and `writer` topology kinds.
+
 ## [0.1.1] - 2026-08-22
 
 - Restore the declared Rust 1.88 compatibility of the x86-64 CPU-floor

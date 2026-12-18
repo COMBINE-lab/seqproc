@@ -193,7 +193,7 @@ fn target_file_name(target: &OutputTarget) -> Option<String> {
     match target {
         OutputTarget::Path(path) => Some(path.to_string_lossy().into_owned()),
         OutputTarget::Discard => Some("/dev/null".to_owned()),
-        OutputTarget::Stdout => None,
+        OutputTarget::Stdout | OutputTarget::Writer(_) => None,
     }
 }
 
@@ -257,6 +257,13 @@ fn writer_for_target(
             }
         }
         OutputTarget::Discard => Ok(Box::new(io::sink())),
+        // Caller sinks are written as-is: no suffix exists to select gzip, and
+        // the caller can wrap the sink in an encoder. Buffering keeps
+        // per-record writes off unbuffered sinks such as pipes.
+        OutputTarget::Writer(writer) => writer
+            .take()
+            .map(|writer| Box::new(BufWriter::new(writer)) as Box<dyn Write + Send>)
+            .ok_or_else(|| OutputTopologyError::WriterAlreadyConsumed.into()),
     }
 }
 
@@ -271,7 +278,7 @@ fn add_fastq_targets(
     }
     if targets
         .iter()
-        .all(|target| !matches!(target, OutputTarget::Stdout))
+        .all(|target| matches!(target, OutputTarget::Path(_) | OutputTarget::Discard))
     {
         let files = targets
             .iter()
@@ -285,7 +292,15 @@ fn add_fastq_targets(
         return Ok(());
     }
     if config.parallel_gzip || config.parallel_gzip_stream {
-        return Err(OutputTopologyError::ParallelGzipStdout.into());
+        let error = if targets
+            .iter()
+            .any(|target| matches!(target, OutputTarget::Stdout))
+        {
+            OutputTopologyError::ParallelGzipStdout
+        } else {
+            OutputTopologyError::ParallelGzipWriter
+        };
+        return Err(error.into());
     }
     let writers = targets
         .iter()
@@ -825,6 +840,17 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     if stdin_sources > 0 && config.accelerated_gzip_input {
         return Err(InputTopologyError::AcceleratedGzipStdin.into());
     }
+    // Stdin and caller-supplied readers share the reader-backed input nodes
+    // and their one-shard-per-lane restriction.
+    let stream_sources = input_lanes
+        .iter()
+        .flat_map(|lane| lane.shards.iter())
+        .chain(interleaved_sources.iter().flatten())
+        .filter(|source| source.is_stream())
+        .count();
+    if stream_sources > stdin_sources && config.accelerated_gzip_input {
+        return Err(InputTopologyError::AcceleratedGzipReader.into());
+    }
 
     let mut graph = Graph::new();
     let input_layout = if interleaved_sources.is_some() {
@@ -859,17 +885,31 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
         })
         .collect::<Vec<_>>();
     if let Some(sources) = &interleaved_sources {
-        if stdin_sources > 0 {
+        if stream_sources > 0 {
             if sources.len() != 1 {
-                return Err(InputTopologyError::InterleavedStdinWithShards.into());
+                let error = if stdin_sources > 0 {
+                    InputTopologyError::InterleavedStdinWithShards
+                } else {
+                    InputTopologyError::InterleavedReaderWithShards
+                };
+                return Err(error.into());
             }
+            let (context, reader) = match &sources[0] {
+                InputSource::Reader(reader) => (
+                    "interleaved reader",
+                    reader
+                        .take()
+                        .ok_or(InputTopologyError::ReaderAlreadyConsumed)?,
+                ),
+                // `stream_sources > 0` with exactly one source leaves stdin.
+                InputSource::Stdin | InputSource::Path(_) => (
+                    "interleaved stdin",
+                    Box::new(io::stdin()) as Box<dyn io::Read + Send>,
+                ),
+            };
             graph.add(
-                InputFastqOp::from_interleaved_reader(io::stdin(), input_lane_count).map_err(
-                    |source| SeqprocError::FastqInput {
-                        context: "interleaved stdin",
-                        source,
-                    },
-                )?,
+                InputFastqOp::from_interleaved_reader(reader, input_lane_count)
+                    .map_err(|source| SeqprocError::FastqInput { context, source })?,
             );
         } else {
             let files = sources
@@ -892,9 +932,14 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
                 source,
             })?);
         }
-    } else if stdin_sources > 0 {
+    } else if stream_sources > 0 {
         if input_lanes.iter().any(|lane| lane.shards.len() != 1) {
-            return Err(InputTopologyError::StdinWithShards.into());
+            let error = if stdin_sources > 0 {
+                InputTopologyError::StdinWithShards
+            } else {
+                InputTopologyError::ReaderWithShards
+            };
+            return Err(error.into());
         }
         let readers = input_lanes
             .iter()
@@ -907,6 +952,9 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
                         source,
                     }),
                 InputSource::Stdin => Ok(Box::new(io::stdin()) as Box<dyn io::Read + Send>),
+                InputSource::Reader(reader) => reader
+                    .take()
+                    .ok_or_else(|| InputTopologyError::ReaderAlreadyConsumed.into()),
             })
             .collect::<SeqprocResult<Vec<_>>>()?;
         graph.add(InputFastqOp::from_readers(readers).map_err(|source| {
@@ -1011,7 +1059,7 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     let compressed_output = primary_targets.iter().any(|target| match target {
         OutputTarget::Path(path) => path_is_gzip(path),
         OutputTarget::Stdout => config.stdout_gzip,
-        OutputTarget::Discard => false,
+        OutputTarget::Discard | OutputTarget::Writer(_) => false,
     });
     let fixed_buffer_bytes = usize::from(config.parallel_gzip_stream)
         .saturating_mul(effective_gzip_threads)
@@ -1287,7 +1335,7 @@ fn statistics_from_graph(
     }
 
     SeqprocStats {
-        schema_version: "1.13.0".to_owned(),
+        schema_version: "1.14.0".to_owned(),
         seqproc_version: env!("CARGO_PKG_VERSION").to_owned(),
         build: build_provenance(),
         statistics_level,
@@ -1841,7 +1889,7 @@ fn interpret_to_pipes(
     }
 
     Ok(SeqprocStats {
-        schema_version: "1.13.0".to_string(),
+        schema_version: "1.14.0".to_string(),
         seqproc_version: env!("CARGO_PKG_VERSION").to_string(),
         build: build_provenance(),
         statistics_level: StatisticsLevel::Detailed,
@@ -2326,7 +2374,7 @@ mod tests {
     #[test]
     fn test_seqproc_stats_serialization() {
         let stats = SeqprocStats {
-            schema_version: "1.13.0".to_string(),
+            schema_version: "1.14.0".to_string(),
             seqproc_version: "0.1.0".to_string(),
             build: build_provenance(),
             statistics_level: StatisticsLevel::Detailed,

@@ -68,6 +68,16 @@ pub enum InputTopologyError {
     InterleavedStdinWithShards,
     #[error("accelerated gzip input is not available for stdin; gzip stdin is auto-detected")]
     AcceleratedGzipStdin,
+    #[error("a caller-supplied reader must be the only shard in its logical input lane")]
+    ReaderWithShards,
+    #[error("an interleaved caller-supplied reader must be the only shard in its input stream")]
+    InterleavedReaderWithShards,
+    #[error(
+        "accelerated gzip input is not available for caller-supplied readers; gzip is auto-detected"
+    )]
+    AcceleratedGzipReader,
+    #[error("a caller-supplied reader was already consumed by an earlier run")]
+    ReaderAlreadyConsumed,
 }
 
 #[derive(Debug, Error)]
@@ -92,6 +102,10 @@ pub enum OutputTopologyError {
     ParallelGzipStdout,
     #[error("parallel single-stream gzip currently supports fixed primary outputs only")]
     ParallelStreamVariableOutputs,
+    #[error("parallel gzip output is not supported when a lane targets a caller-supplied writer")]
+    ParallelGzipWriter,
+    #[error("a caller-supplied writer was already consumed by an earlier run")]
+    WriterAlreadyConsumed,
 }
 
 #[derive(Debug, Error)]
