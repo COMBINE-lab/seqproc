@@ -278,3 +278,124 @@ fn parallel_gzip_with_a_writer_is_a_typed_error() {
         ))
     ));
 }
+
+fn generate_paired_fastq(count: usize) -> (String, String) {
+    let mut r1 = String::with_capacity(count * 40);
+    let mut r2 = String::with_capacity(count * 40);
+    let bases = *b"ACGT";
+    for idx in 0..count {
+        let b0 = bases[idx % 4] as char;
+        let b1 = bases[(idx / 4) % 4] as char;
+        let b2 = bases[(idx / 16) % 4] as char;
+        let b3 = bases[(idx / 64) % 4] as char;
+        let u0 = bases[(idx + 1) % 4] as char;
+        let u1 = bases[(idx + 2) % 4] as char;
+        let u2 = bases[(idx + 3) % 4] as char;
+        r1.push_str(&format!(
+            "@frag_{idx:05}\n{b0}{b1}{b2}{b3}{u0}{u1}{u2}GGG\n+\nIIIIIIIIII\n"
+        ));
+        r2.push_str(&format!(
+            "@frag_{idx:05}\nTTTT{b0}{b1}{b2}{b3}CC\n+\nIIIIIIIIII\n"
+        ));
+    }
+    (r1, r2)
+}
+
+fn parse_fastq_records(bytes: &[u8]) -> Vec<(String, String)> {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len() % 4, 0, "expected complete 4-line FASTQ records");
+    lines
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| (chunk[0].to_owned(), chunk[1].to_owned()))
+        .collect()
+}
+
+/// If a downstream pipe consumer dies early, `run` must surface a graph
+/// execution error (never hang, and never misclassify as `StdoutBrokenPipe`).
+#[test]
+fn early_closed_pipe_consumer_returns_execution_error() {
+    let (r1_text, r2_text) = generate_paired_fastq(4_000);
+    let directory = tempdir().unwrap();
+    let read1 = directory.path().join("r1.fastq");
+    let read2 = directory.path().join("r2.fastq");
+    fs::write(&read1, &r1_text).unwrap();
+    fs::write(&read2, &r2_text).unwrap();
+
+    let (pipe1_reader, pipe1_writer) = io::pipe().unwrap();
+    let (pipe2_reader, pipe2_writer) = io::pipe().unwrap();
+    // Close both read ends before running so writes immediately hit EPIPE.
+    drop(pipe1_reader);
+    drop(pipe2_reader);
+
+    let config = RunConfig::new("unused")
+        .with_input_lanes([InputLane::single(read1), InputLane::single(read2)])
+        .with_outputs([
+            OutputTarget::writer(pipe1_writer),
+            OutputTarget::writer(pipe2_writer),
+        ]);
+    let err = run(config, compile_geom_typed(GEOMETRY).unwrap()).unwrap_err();
+    assert!(
+        matches!(err, SeqprocError::GraphExecution { .. }),
+        "expected GraphExecution on broken pipe writer, got: {err:?}"
+    );
+}
+
+/// Multi-threaded path inputs streaming into pipes must preserve R1/R2 pairing
+/// and emit the exact set of transformed fragments.
+#[test]
+fn multithreaded_path_inputs_stream_into_pipes() {
+    use std::collections::BTreeMap;
+
+    const N: usize = 4_000;
+    let (r1_text, r2_text) = generate_paired_fastq(N);
+    let directory = tempdir().unwrap();
+    let read1 = directory.path().join("r1.fastq");
+    let read2 = directory.path().join("r2.fastq");
+    fs::write(&read1, &r1_text).unwrap();
+    fs::write(&read2, &r2_text).unwrap();
+
+    let (mut pipe1_reader, pipe1_writer) = io::pipe().unwrap();
+    let (mut pipe2_reader, pipe2_writer) = io::pipe().unwrap();
+    let consumer1 = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe1_reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let consumer2 = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe2_reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+
+    let mut config = RunConfig::new("unused")
+        .with_input_lanes([InputLane::single(read1), InputLane::single(read2)])
+        .with_outputs([
+            OutputTarget::writer(pipe1_writer),
+            OutputTarget::writer(pipe2_writer),
+        ]);
+    config.threads = 4;
+    config.statistics_level = seqproc::execute::StatisticsLevel::Basic;
+    let report = run(config, compile_geom_typed(GEOMETRY).unwrap()).unwrap();
+
+    let out1 = parse_fastq_records(&consumer1.join().unwrap());
+    let out2 = parse_fastq_records(&consumer2.join().unwrap());
+    assert_eq!(out1.len(), N);
+    assert_eq!(out2.len(), N);
+
+    let mut observed = BTreeMap::new();
+    for ((h1, s1), (h2, s2)) in out1.into_iter().zip(out2) {
+        assert_eq!(h1, h2, "R1 and R2 headers must stay paired across threads");
+        assert_eq!(s1.len(), 7);
+        assert_eq!(s2.len(), 10);
+        observed.insert(h1, (s1, s2));
+    }
+    assert_eq!(observed.len(), N);
+
+    let stats = report.statistics.expect("basic statistics requested");
+    assert_eq!(stats.total_fragments, N as u64);
+    assert_eq!(stats.accepted_fragments, N as u64);
+    assert_eq!(stats.rejected_fragments, 0);
+}

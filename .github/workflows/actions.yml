@@ -57,6 +57,7 @@ jobs:
           --test paper_chemistry_tests
           --test diff_tests
           --test stream_api_tests
+          --test batch_api_tests
           --no-fail-fast
 
       - name: clippy (library, binaries, and tests)

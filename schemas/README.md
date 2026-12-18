@@ -74,10 +74,13 @@ version, CPU floor, and ANTISEQUENCE SIMD backend. This makes
 performance-affecting artifact selection part of every statistics report
 rather than external bookkeeping.
 
-Schema 1.14.0 adds the `reader` input-topology kind and the `writer`
-output-topology kind, reported when a library caller supplies an in-process
-stream through `InputSource::Reader` or `OutputTarget::Writer`. The CLI cannot
-produce either value.
+Schema 1.14.0 adds the `reader` input-topology kind and the `writer` and
+`batch` output-topology kinds, reported when a library caller supplies an
+in-process stream (`InputSource::Reader`, `OutputTarget::Writer`) or consumes
+transformed batches directly in memory (`start_batch_stream`,
+`run_with_batch_consumer`), and raises the lane-arity bounds (`input_arity`,
+`output_arity`, `input_lanes`, `output_lanes`) from 3 to 8 to match
+`MAX_INPUT_LANES`. The CLI cannot produce `reader`, `writer`, or `batch`.
 
 Additive fields require a schema minor version. Removing fields, changing their
 meaning, or changing types requires a schema major version and a new file.

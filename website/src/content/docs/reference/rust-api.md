@@ -99,6 +99,28 @@ let report = run(config, compiled)?;
   fragments follows the usual rules: input order with one thread or
   `preserve_order`, otherwise unordered.
 
+### Synchronized in-memory batches
+
+When an embedding program wants transformed reads directly in memory — without
+formatting or re-parsing FASTQ — `seqproc::batch` provides two parallel APIs:
+
+- **`execute::start_batch_stream(config, compiled, BatchStreamConfig)`** returns
+  a thread-safe `BatchStream`. Multiple downstream consumer threads (including
+  scoped threads borrowing non-`'static` state) can pull lockstep-paired
+  `TransformedBatch` values concurrently via `BatchStream::next_batch` and
+  return them via `BatchStream::recycle` to reuse flat per-lane byte buffers.
+  By default, only sequences are copied (`include_names = false`,
+  `include_quals = false`).
+- **`execute::run_with_batch_consumer(config, compiled, consumer)`** executes a
+  `BatchConsumer` (`Clone + Send + 'static`) directly inside `seqproc`'s worker
+  threads on zero-copy `TransformedBatchView` slices, calling
+  `on_worker_finish` on every active worker clone before returning `RunReport`.
+
+Both APIs require primary FASTQ outputs and demultiplexing to be unset on
+`RunConfig` (conflicting settings return
+`OutputTopologyError::BatchOutputConflict`). Unassigned outputs and statistics
+remain supported.
+
 `RunConfig::with_interleaved_input` supplies ordered physical shards whose
 records alternate by logical lane. The compiled geometry determines arity;
 callers do not repeat it in the run configuration.

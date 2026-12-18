@@ -70,6 +70,10 @@ nix = { version = "0.31", features = ["fs"] }
 
 [features]
 default = ["release-simd"]
+# Portable x86-64 SSE2 / aarch64 NEON matcher floor for library consumers
+# (mutually exclusive with `release-simd`; select with
+# `--no-default-features --features baseline-simd`).
+baseline-simd = ["antisequence/baseline-simd"]
 # seqproc is an executable application, so its supported x86_64 release floor
 # is AVX2/x86-64-v3. ANTISEQUENCE itself retains a lower SSE2 library default.
 release-simd = ["antisequence/release-simd"]

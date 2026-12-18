@@ -117,11 +117,11 @@
       }
     },
     "input_layout": { "enum": ["separate", "interleaved"] },
-    "input_arity": { "type": "integer", "minimum": 1, "maximum": 3 },
-    "output_arity": { "type": "integer", "minimum": 1, "maximum": 3 },
+    "input_arity": { "type": "integer", "minimum": 1, "maximum": 8 },
+    "output_arity": { "type": "integer", "minimum": 1, "maximum": 8 },
     "output_topology": {
       "type": "array",
-      "items": { "enum": ["path", "stdout", "discard", "writer"] }
+      "items": { "enum": ["path", "stdout", "discard", "writer", "batch"] }
     },
     "graph_optimization": {
       "type": "object",
@@ -204,8 +204,8 @@
             "automatic_batch_size": { "type": "boolean" },
             "automatic_queue_capacity": { "type": "boolean" },
             "automatic_max_in_flight": { "type": "boolean" },
-            "input_lanes": { "type": "integer", "minimum": 1, "maximum": 3 },
-            "output_lanes": { "type": "integer", "minimum": 1, "maximum": 3 },
+            "input_lanes": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "output_lanes": { "type": "integer", "minimum": 1, "maximum": 8 },
             "estimated_bases_per_fragment": { "type": "integer", "minimum": 1 },
             "compressed_input": { "type": "boolean" },
             "compressed_output": { "type": "boolean" },

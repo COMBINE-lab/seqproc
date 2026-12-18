@@ -42,6 +42,7 @@ pub struct GeometryDiagnostic {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum InputTopologyError {
     #[error("at least one FASTQ input lane is required")]
     MissingLanes,
@@ -84,6 +85,7 @@ pub enum InputTopologyError {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OutputTopologyError {
     #[error("at least one primary FASTQ output target must not be discard")]
     MissingPrimaryOutput,
@@ -109,6 +111,8 @@ pub enum OutputTopologyError {
     ParallelGzipWriter,
     #[error("a caller-supplied writer was already consumed by an earlier run")]
     WriterAlreadyConsumed,
+    #[error("batch execution cannot be combined with primary FASTQ outputs or demultiplexing")]
+    BatchOutputConflict,
 }
 
 #[derive(Debug, Error)]

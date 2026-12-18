@@ -100,6 +100,7 @@ impl Eq for WriterTarget {}
 
 /// One FASTQ source.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InputSource {
     Path(PathBuf),
     Stdin,
@@ -153,6 +154,7 @@ impl<P: Into<PathBuf>> From<P> for InputSource {
 
 /// One FASTQ output destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutputTarget {
     Path(PathBuf),
     Stdout,
