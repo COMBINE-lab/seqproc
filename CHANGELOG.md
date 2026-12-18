@@ -12,6 +12,16 @@ All notable changes to seqproc are documented here. This project follows
   reads without intermediate files. Both enums gain a variant, which is a
   breaking change for exhaustive matches. Summary schema 1.14.0 adds the
   matching `reader` and `writer` topology kinds.
+- Add conservative `seqproc import seqspec` support for seqspec 0.3/0.4 input
+  layouts, with network-free assessment, atomic provenance bundles, exact
+  resource verification, a pinned official-corpus compatibility report with
+  one row per source specification, and emitted compiling EFGDL conversions.
+- Support variable-length, clipped, gzip-compressed, and reverse-oriented
+  onlists natively through explicit EFGDL 2 pattern-boundary, projection, and
+  orientation annotations; legacy geometries retain their prior semantics and
+  pay no feature-path overhead.
+- Increase the bounded FASTQ lane model from three to eight across the parser,
+  CLI, streaming topology, outputs, and unassigned-read routing.
 
 ## [0.1.1] - 2026-08-22
 
