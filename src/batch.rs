@@ -798,7 +798,7 @@ impl<T: Trace> GraphNode<T> for BatchStreamNode {
             lane.reserve_fragments(reads.len(), self.include_names, self.include_quals);
         }
         for read in &reads {
-            for lane in 0..self.arity {
+            for (lane, lane_buf) in batch.lanes.iter_mut().take(self.arity).enumerate() {
                 let lane_idx = (lane + 1) as u8;
                 let seq_map = read.str_mappings(StrType::Seq(lane_idx)).ok_or_else(|| {
                     AntiseqError::NameError {
@@ -807,7 +807,7 @@ impl<T: Trace> GraphNode<T> for BatchStreamNode {
                         context: "BatchStreamOp",
                     }
                 })?;
-                batch.lanes[lane].push_seq(seq_map.string());
+                lane_buf.push_seq(seq_map.string());
                 if self.include_names {
                     let name_map = read.str_mappings(StrType::Name(lane_idx)).ok_or_else(|| {
                         AntiseqError::NameError {
@@ -816,7 +816,7 @@ impl<T: Trace> GraphNode<T> for BatchStreamNode {
                             context: "BatchStreamOp",
                         }
                     })?;
-                    batch.lanes[lane].push_name(name_map.string());
+                    lane_buf.push_name(name_map.string());
                 }
                 if self.include_quals {
                     let qual = seq_map.qual().ok_or_else(|| AntiseqError::NameError {
@@ -824,7 +824,7 @@ impl<T: Trace> GraphNode<T> for BatchStreamNode {
                         read: read.clone(),
                         context: "BatchStreamOp",
                     })?;
-                    batch.lanes[lane].push_qual(qual);
+                    lane_buf.push_qual(qual);
                 }
             }
         }
