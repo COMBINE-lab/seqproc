@@ -2404,7 +2404,7 @@ checksum = "d4f410fedcf71af0345d7607d246e7ad15faaadd49d240ee3b24e5dc21a820ac"
 
 [[package]]
 name = "seqproc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "antisequence",
  "anyhow",

@@ -5,6 +5,8 @@ All notable changes to seqproc are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 - Add caller-supplied stream endpoints to the Rust API: `InputSource::Reader`
   and `OutputTarget::Writer` (built with `InputSource::reader` and
   `OutputTarget::writer`) let `run` read FASTQ from any `Read + Send` and write
@@ -18,10 +20,11 @@ All notable changes to seqproc are documented here. This project follows
   serialization or re-parsing.
 - Mark `InputSource`, `OutputTarget`, `InputTopologyError`, and
   `OutputTopologyError` `#[non_exhaustive]` (breaking change for exhaustive
-  matches, targeting 0.2.0).
-- Expose a `baseline-simd` Cargo feature forwarding
-  `antisequence/baseline-simd` so library consumers can select the portable
-  SSE2/NEON matcher floor with `--no-default-features --features baseline-simd`.
+  matches).
+- Upgrade `antisequence` to `0.1.1` (migrating from `needletail 0.5`/`xz2` to
+  `needletail 0.7.4`/`liblzma` and upgrading `rapidgzip-core` to `0.3.2`) so
+  downstream crates linking `needletail 0.7` / `liblzma` no longer hit a
+  `links = "lzma"` conflict.
 - Summary schema 1.14.0 adds the `reader`, `writer`, and `batch` topology kinds
   and raises the validated lane-arity cap from 3 to 8 (matching
   `MAX_INPUT_LANES`).
@@ -94,6 +97,7 @@ release.
 - Reproducible multi-platform binary release automation with explicit CPU
   floors.
 
-[Unreleased]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/COMBINE-lab/seqproc/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/COMBINE-lab/seqproc/releases/tag/v0.1.0

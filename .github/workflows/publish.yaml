@@ -1,0 +1,158 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run packaging and dry-run checks without publishing to crates.io"
+        type: boolean
+        default: true
+
+concurrency:
+  group: seqproc-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository_owner == 'COMBINE-lab'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      RUSTFLAGS: -C target-cpu=x86-64-v3 -D warnings
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: seqproc-publish
+
+      - name: Extract package versions and verify tag alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          seqproc_ver="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "seqproc") | .version')"
+          import_ver="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "seqproc-seqspec-import") | .version')"
+          echo "seqproc_version=${seqproc_ver}" >> "$GITHUB_OUTPUT"
+          echo "import_version=${import_ver}" >> "$GITHUB_OUTPUT"
+          echo "seqproc version: ${seqproc_ver}"
+          echo "seqproc-seqspec-import version: ${import_ver}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            expected="v${seqproc_ver}"
+            if [[ "${GITHUB_REF_NAME}" != "${expected}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match seqproc Cargo.toml version ${seqproc_ver} (expected ${expected})"
+              exit 1
+            fi
+          fi
+
+      - name: Assert no git dependencies in publishable manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in Cargo.toml crates/seqproc-seqspec-import/Cargo.toml; do
+            if grep -Eq '^\s*[^#].*\bgit\s*=' "${manifest}"; then
+              echo "::error::${manifest} contains a git dependency; cannot publish to crates.io"
+              exit 1
+            fi
+          done
+
+      - name: Verify formatting, tests, and clippy
+        run: |
+          cargo fmt --all --check
+          cargo test --locked --workspace --lib --bins --test batch_api_tests --test stream_api_tests
+          cargo clippy --locked --workspace --lib --bins --tests -- -D warnings
+
+      - name: Dry-run package seqproc-seqspec-import
+        run: |
+          cargo package -p seqproc-seqspec-import --locked --list >/dev/null
+          cargo publish -p seqproc-seqspec-import --dry-run --locked
+
+      - name: Check crates.io publication status
+        id: crates_io
+        shell: bash
+        run: |
+          set -euo pipefail
+          import_ver="${{ steps.meta.outputs.import_version }}"
+          seqproc_ver="${{ steps.meta.outputs.seqproc_version }}"
+
+          import_status="$(curl -s -o /dev/null -w '%{http_code}' -A 'COMBINE-lab-seqproc-release-workflow' "https://crates.io/api/v1/crates/seqproc-seqspec-import/${import_ver}")"
+          if [[ "${import_status}" == "200" ]]; then
+            echo "import_published=true" >> "$GITHUB_OUTPUT"
+            echo "seqproc-seqspec-import ${import_ver} is already published on crates.io."
+          else
+            echo "import_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          seqproc_status="$(curl -s -o /dev/null -w '%{http_code}' -A 'COMBINE-lab-seqproc-release-workflow' "https://crates.io/api/v1/crates/seqproc/${seqproc_ver}")"
+          if [[ "${seqproc_status}" == "200" ]]; then
+            echo "seqproc_published=true" >> "$GITHUB_OUTPUT"
+            echo "seqproc ${seqproc_ver} is already published on crates.io."
+          else
+            echo "seqproc_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish seqproc-seqspec-import to crates.io
+        if: >-
+          steps.crates_io.outputs.import_published != 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "::error::CRATES_IO_TOKEN secret is not configured in this repository/organization"
+            exit 1
+          fi
+          import_ver="${{ steps.meta.outputs.import_version }}"
+          cargo publish -p seqproc-seqspec-import --locked
+
+          echo "Waiting for crates.io sparse index to expose seqproc-seqspec-import ${import_ver}..."
+          for attempt in $(seq 1 36); do
+            if curl -fsS -A 'COMBINE-lab-seqproc-release-workflow' \
+              "https://index.crates.io/se/qp/seqproc-seqspec-import" \
+              | grep -q "\"vers\":\"${import_ver}\""; then
+              echo "seqproc-seqspec-import ${import_ver} is visible in crates.io sparse index (attempt ${attempt})."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for seqproc-seqspec-import ${import_ver} in crates.io sparse index"
+          exit 1
+
+      - name: Verify seqproc package list
+        run: cargo package -p seqproc --locked --list >/dev/null
+
+      - name: Dry-run package seqproc (when seqproc-seqspec-import is on crates.io)
+        if: >-
+          steps.crates_io.outputs.import_published == 'true' ||
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+        run: cargo publish -p seqproc --dry-run --locked
+
+      - name: Publish seqproc to crates.io
+        if: >-
+          steps.crates_io.outputs.seqproc_published != 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "::error::CRATES_IO_TOKEN secret is not configured in this repository/organization"
+            exit 1
+          fi
+          cargo publish -p seqproc --locked

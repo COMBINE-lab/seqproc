@@ -224,9 +224,11 @@ if [[ "$PUBLISH" == true ]]; then
             echo "seqproc-seqspec-import ${IMPORT_VERSION} is already published on crates.io; skipping."
         else
             run cargo publish -p seqproc-seqspec-import --locked
-            echo "Waiting for crates.io index to propagate seqproc-seqspec-import ${IMPORT_VERSION}..."
-            for _ in $(seq 1 24); do
-                if crate_is_published "seqproc-seqspec-import" "$IMPORT_VERSION"; then
+            echo "Waiting for crates.io sparse index to propagate seqproc-seqspec-import ${IMPORT_VERSION}..."
+            for _ in $(seq 1 36); do
+                if curl -fsS -A 'COMBINE-lab-seqproc-release-script' \
+                    "https://index.crates.io/se/qp/seqproc-seqspec-import" \
+                    | grep -q "\"vers\":\"${IMPORT_VERSION}\""; then
                     break
                 fi
                 sleep 5
