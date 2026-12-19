@@ -68,7 +68,7 @@ dependencies; the ANTISEQUENCE audit covers its backend dependencies.
 | `criterion` (dev) | 0.5.1 | 0.8.2 | Defer: benchmark harness migration is not release-critical. |
 | `proptest` (dev) | 1.11.0 | 1.11.0 | Keep; current. |
 | `flate2` | 1.1.9 | 1.1.9 | Keep; current zlib-rs backend for gzip streams and tests. |
-| `jsonschema` (dev) | 0.50.0 | 0.50.0 | Added without resolver/network features; validates every emitted summary deeply against schema 1.13.0. |
+| `jsonschema` (dev) | 0.50.0 | 0.50.0 | Added without resolver/network features; validates every emitted summary deeply against schema 1.14.0. |
 
 ANTISEQUENCE separately records performance-sensitive backend candidates:
 `needletail` 0.7, `rapidgzip-core` 0.3, rand/rand_xoshiro, and rustc-hash 2.

@@ -2,12 +2,16 @@ use std::{
     fs::File,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
 };
 
 use antisequence::expr::fmt_expr;
 use antisequence::graph::TryOp;
 use antisequence::graph::*;
+pub use antisequence::graph::{
+    ExecutionMode, GraphOptimizationConfig, PipelineInputMode, StatisticsLevel,
+};
 use anyhow::{anyhow, bail, Result as AnyResult};
 use chumsky::{error::Rich, input::Input, Parser};
 use flate2::{write::GzEncoder, Compression};
@@ -18,6 +22,10 @@ use tempfile::tempdir;
 use tracing::info;
 
 use crate::{
+    batch::{
+        BatchConsumer, BatchConsumerNode, BatchQueue, BatchStream, BatchStreamConfig,
+        BatchStreamNode,
+    },
     build_info::{build_provenance, BuildProvenance},
     compile::{compile, CompiledData},
     demux::DemuxConfig,
@@ -193,7 +201,7 @@ fn target_file_name(target: &OutputTarget) -> Option<String> {
     match target {
         OutputTarget::Path(path) => Some(path.to_string_lossy().into_owned()),
         OutputTarget::Discard => Some("/dev/null".to_owned()),
-        OutputTarget::Stdout => None,
+        OutputTarget::Stdout | OutputTarget::Writer(_) => None,
     }
 }
 
@@ -257,6 +265,13 @@ fn writer_for_target(
             }
         }
         OutputTarget::Discard => Ok(Box::new(io::sink())),
+        // Caller sinks are written as-is: no suffix exists to select gzip, and
+        // the caller can wrap the sink in an encoder. Buffering keeps
+        // per-record writes off unbuffered sinks such as pipes.
+        OutputTarget::Writer(writer) => writer
+            .take()
+            .map(|writer| Box::new(BufWriter::new(writer)) as Box<dyn Write + Send>)
+            .ok_or_else(|| OutputTopologyError::WriterAlreadyConsumed.into()),
     }
 }
 
@@ -271,7 +286,7 @@ fn add_fastq_targets(
     }
     if targets
         .iter()
-        .all(|target| !matches!(target, OutputTarget::Stdout))
+        .all(|target| matches!(target, OutputTarget::Path(_) | OutputTarget::Discard))
     {
         let files = targets
             .iter()
@@ -285,7 +300,15 @@ fn add_fastq_targets(
         return Ok(());
     }
     if config.parallel_gzip || config.parallel_gzip_stream {
-        return Err(OutputTopologyError::ParallelGzipStdout.into());
+        let error = if targets
+            .iter()
+            .any(|target| matches!(target, OutputTarget::Stdout))
+        {
+            OutputTopologyError::ParallelGzipStdout
+        } else {
+            OutputTopologyError::ParallelGzipWriter
+        };
+        return Err(error.into());
     }
     let writers = targets
         .iter()
@@ -620,9 +643,191 @@ pub struct RejectionReasonCount {
     pub count: u64,
 }
 
+type BatchOutputInstaller = Box<dyn FnOnce(&mut Graph, usize) -> SeqprocResult<()>>;
+
+struct PreparedRun {
+    config: RunConfig,
+    graph: CompiledGraph,
+    execution_request: ExecutionRequest,
+    optimization: GraphOptimizationReport,
+    resolved_resources: crate::resources::ResolvedResources,
+    effective_gzip_threads: usize,
+    statistics_level: StatisticsLevel,
+    input_topology: Vec<Vec<String>>,
+    input_layout: &'static str,
+    input_lane_count: usize,
+    output_arity: usize,
+    reported_output_topology: Vec<String>,
+}
+
+impl PreparedRun {
+    fn execute(self) -> SeqprocResult<RunReport> {
+        let Self {
+            config,
+            graph,
+            execution_request,
+            optimization,
+            resolved_resources,
+            effective_gzip_threads,
+            statistics_level,
+            input_topology,
+            input_layout,
+            input_lane_count,
+            output_arity,
+            reported_output_topology,
+        } = self;
+
+        let planned = graph.try_run_planned(execution_request).map_err(|source| {
+            if is_fastq_input_error(&source) {
+                return SeqprocError::FastqInput {
+                    context: "runtime",
+                    source,
+                };
+            }
+            if matches!(
+                &source,
+                antisequence::errors::Error::InvalidPipelineConfig(_)
+                    | antisequence::errors::Error::InvalidPipelineGraph(_)
+            ) {
+                return SeqprocError::ExecutionPlanning { source };
+            }
+            if is_stdout_broken_pipe_error(&source) {
+                return SeqprocError::StdoutBrokenPipe {
+                    operation: "FASTQ output",
+                };
+            }
+            SeqprocError::GraphExecution { source }
+        })?;
+        let execution_plan = planned.plan;
+        let pipeline = planned.pipeline;
+
+        let statistics = statistics_level.is_enabled().then(|| {
+            statistics_from_graph(
+                &graph,
+                statistics_level,
+                config.call.clone(),
+                config.geometry_digest.clone(),
+                RuntimeProvenance {
+                    config: &config,
+                    gzip_compression_threads: effective_gzip_threads,
+                    optimization: &optimization,
+                    execution_plan: &execution_plan,
+                    resources: resolved_resources.report(),
+                    input_topology: &input_topology,
+                    input_layout,
+                    input_arity: input_lane_count,
+                    output_arity,
+                    output_topology: &reported_output_topology,
+                },
+            )
+        });
+        Ok(RunReport {
+            build: build_provenance(),
+            effective_threads: config.threads,
+            ordered_output: config.preserve_order || config.threads == 1,
+            statistics_level,
+            gzip_compression_level: config.gzip_level,
+            parallel_gzip_members: config.parallel_gzip,
+            parallel_gzip_stream: config.parallel_gzip_stream,
+            gzip_compression_threads: effective_gzip_threads,
+            gzip_block_size: config.gzip_block_size,
+            gzip_input_backend: if config.accelerated_gzip_input {
+                "rapidgzip-core".to_owned()
+            } else {
+                "needletail-auto".to_owned()
+            },
+            gzip_input_threads: if config.accelerated_gzip_input {
+                config.gzip_input_threads
+            } else {
+                1
+            },
+            gzip_input_chunk_size: if config.accelerated_gzip_input {
+                config.gzip_input_chunk_size
+            } else {
+                0
+            },
+            graph_optimization: optimization,
+            execution_plan,
+            resources: resolved_resources.report().clone(),
+            input_topology,
+            input_layout: input_layout.to_owned(),
+            input_arity: input_lane_count,
+            output_arity,
+            output_topology: reported_output_topology,
+            pipeline,
+            statistics,
+        })
+    }
+}
+
 /// Execute a compiled geometry through one pipeline for normal, summary,
 /// demultiplexed, and unassigned-read runs.
 pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunReport> {
+    prepare_run(config, compiled_data, None)?.execute()
+}
+
+/// Execute a compiled geometry in process, invoking a cloned [`BatchConsumer`]
+/// directly on each `seqproc` worker thread with zero-copy synchronized read
+/// batches.
+///
+/// Primary FASTQ outputs and demultiplexing must be unset on `config`;
+/// `unassigned_outputs` may still be configured normally.
+pub fn run_with_batch_consumer<C: BatchConsumer>(
+    config: RunConfig,
+    compiled_data: CompiledData,
+    consumer: C,
+) -> SeqprocResult<RunReport> {
+    let installer: BatchOutputInstaller = Box::new(move |graph, output_arity| {
+        graph.add(BatchConsumerNode::new(consumer, output_arity));
+        Ok(())
+    });
+    prepare_run(config, compiled_data, Some(installer))?.execute()
+}
+
+/// Start a background `seqproc` pipeline that streams owned, lockstep-paired
+/// [`crate::batch::TransformedBatch`]es to one or more parallel downstream
+/// consumer threads via [`BatchStream`].
+///
+/// Input topology, resource bindings, and graph compilation are validated
+/// synchronously before the background driver thread is spawned. Primary FASTQ
+/// outputs and demultiplexing must be unset on `config`; `unassigned_outputs`
+/// may still be configured normally.
+pub fn start_batch_stream(
+    config: RunConfig,
+    compiled_data: CompiledData,
+    stream_config: BatchStreamConfig,
+) -> SeqprocResult<BatchStream> {
+    let queue = Arc::new(BatchQueue::new(stream_config.capacity));
+    let producer_queue = Arc::clone(&queue);
+    let installer: BatchOutputInstaller = Box::new(move |graph, output_arity| {
+        graph.add(BatchStreamNode::new(
+            producer_queue,
+            output_arity,
+            stream_config,
+        ));
+        Ok(())
+    });
+    let prepared = prepare_run(config, compiled_data, Some(installer))?;
+    let output_arity = prepared.output_arity;
+    let close_queue = Arc::clone(&queue);
+    let handle = thread::spawn(move || {
+        struct CloseOnDrop(Arc<BatchQueue>);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let _guard = CloseOnDrop(close_queue);
+        prepared.execute()
+    });
+    Ok(BatchStream::new(queue, output_arity, handle))
+}
+
+fn prepare_run(
+    config: RunConfig,
+    compiled_data: CompiledData,
+    batch_output: Option<BatchOutputInstaller>,
+) -> SeqprocResult<PreparedRun> {
     if config.threads == 0 {
         return Err(ExecutionConfigError::ThreadCount(config.threads).into());
     }
@@ -723,60 +928,74 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
         config.geometry_base.as_deref(),
     )?;
 
+    let is_batch_output = batch_output.is_some();
     let output_arity = compiled_data
         .transformation
         .as_ref()
         .map_or(input_lane_count, Vec::len);
-    if config.demux.is_none() {
-        if let Some(transformations) = &compiled_data.transformation {
-            if config.output_compatibility == OutputCompatibility::LegacyPrefix
-                && config.outputs.is_none()
-                && transformations.len() == 2
-                && (config.output1.is_none() || config.output2.is_none())
-            {
-                return Err(OutputTopologyError::LegacyPairedOutputRequired.into());
+    let primary_targets = if is_batch_output {
+        if config.demux.is_some()
+            || config.output1.is_some()
+            || config.output2.is_some()
+            || config.outputs.as_ref().is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| !matches!(target, OutputTarget::Discard))
+            })
+        {
+            return Err(OutputTopologyError::BatchOutputConflict.into());
+        }
+        Vec::new()
+    } else {
+        if config.demux.is_none() {
+            if let Some(transformations) = &compiled_data.transformation {
+                if config.output_compatibility == OutputCompatibility::LegacyPrefix
+                    && config.outputs.is_none()
+                    && transformations.len() == 2
+                    && (config.output1.is_none() || config.output2.is_none())
+                {
+                    return Err(OutputTopologyError::LegacyPairedOutputRequired.into());
+                }
             }
         }
-    }
-    let primary_targets = config
-        .outputs
-        .clone()
-        .unwrap_or_else(|| output_targets_from_legacy(&config));
-    if config.demux.is_some()
-        && primary_targets
-            .iter()
-            .any(|target| !matches!(target, OutputTarget::Discard))
-    {
-        return Err(OutputTopologyError::PrimaryOutputsWithDemultiplexing.into());
-    }
-    if config.demux.is_none()
-        && !primary_targets
-            .iter()
-            .any(|target| !matches!(target, OutputTarget::Discard))
-    {
-        return Err(OutputTopologyError::MissingPrimaryOutput.into());
-    }
-    // Before explicit output transformations existed, the flag-only CLI
-    // allowed a prefix of the input lanes to be written. In particular, a
-    // paired geometry plus only `-o` wrote read 1. Preserve that EFGDL 1
-    // contract for one compatibility cycle; transformed and explicitly typed
-    // output lists retain exact arity checking.
-    let legacy_untransformed_prefix = config.output_compatibility
-        == OutputCompatibility::LegacyPrefix
-        && config.outputs.is_none()
-        && compiled_data.transformation.is_none()
-        && !primary_targets.is_empty()
-        && primary_targets.len() <= output_arity;
-    if config.demux.is_none()
-        && !legacy_untransformed_prefix
-        && primary_targets.len() != output_arity
-    {
-        return Err(OutputTopologyError::ArityMismatch {
-            required: output_arity,
-            supplied: primary_targets.len(),
+        let targets = config
+            .outputs
+            .clone()
+            .unwrap_or_else(|| output_targets_from_legacy(&config));
+        if config.demux.is_some()
+            && targets
+                .iter()
+                .any(|target| !matches!(target, OutputTarget::Discard))
+        {
+            return Err(OutputTopologyError::PrimaryOutputsWithDemultiplexing.into());
         }
-        .into());
-    }
+        if config.demux.is_none()
+            && !targets
+                .iter()
+                .any(|target| !matches!(target, OutputTarget::Discard))
+        {
+            return Err(OutputTopologyError::MissingPrimaryOutput.into());
+        }
+        // Before explicit output transformations existed, the flag-only CLI
+        // allowed a prefix of the input lanes to be written. In particular, a
+        // paired geometry plus only `-o` wrote read 1. Preserve that EFGDL 1
+        // contract for one compatibility cycle; transformed and explicitly typed
+        // output lists retain exact arity checking.
+        let legacy_untransformed_prefix = config.output_compatibility
+            == OutputCompatibility::LegacyPrefix
+            && config.outputs.is_none()
+            && compiled_data.transformation.is_none()
+            && !targets.is_empty()
+            && targets.len() <= output_arity;
+        if config.demux.is_none() && !legacy_untransformed_prefix && targets.len() != output_arity {
+            return Err(OutputTopologyError::ArityMismatch {
+                required: output_arity,
+                supplied: targets.len(),
+            }
+            .into());
+        }
+        targets
+    };
     let unassigned_targets = config
         .unassigned_outputs
         .clone()
@@ -804,7 +1023,9 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     // but still emit one path-backed FASTQ per output lane. Keep provenance
     // aligned with the effective writer graph rather than leaking the
     // placeholder Discard targets used when no fixed --outN paths are given.
-    let reported_output_topology = if config.demux.is_some() {
+    let reported_output_topology = if is_batch_output {
+        vec!["batch".to_owned(); output_arity]
+    } else if config.demux.is_some() {
         vec!["path".to_owned(); output_arity]
     } else {
         primary_targets
@@ -824,6 +1045,17 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     }
     if stdin_sources > 0 && config.accelerated_gzip_input {
         return Err(InputTopologyError::AcceleratedGzipStdin.into());
+    }
+    // Stdin and caller-supplied readers share the reader-backed input nodes
+    // and their one-shard-per-lane restriction.
+    let stream_sources = input_lanes
+        .iter()
+        .flat_map(|lane| lane.shards.iter())
+        .chain(interleaved_sources.iter().flatten())
+        .filter(|source| source.is_stream())
+        .count();
+    if stream_sources > stdin_sources && config.accelerated_gzip_input {
+        return Err(InputTopologyError::AcceleratedGzipReader.into());
     }
 
     let mut graph = Graph::new();
@@ -859,17 +1091,31 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
         })
         .collect::<Vec<_>>();
     if let Some(sources) = &interleaved_sources {
-        if stdin_sources > 0 {
+        if stream_sources > 0 {
             if sources.len() != 1 {
-                return Err(InputTopologyError::InterleavedStdinWithShards.into());
+                let error = if stdin_sources > 0 {
+                    InputTopologyError::InterleavedStdinWithShards
+                } else {
+                    InputTopologyError::InterleavedReaderWithShards
+                };
+                return Err(error.into());
             }
+            let (context, reader) = match &sources[0] {
+                InputSource::Reader(reader) => (
+                    "interleaved reader",
+                    reader
+                        .take()
+                        .ok_or(InputTopologyError::ReaderAlreadyConsumed)?,
+                ),
+                // `stream_sources > 0` with exactly one source leaves stdin.
+                InputSource::Stdin | InputSource::Path(_) => (
+                    "interleaved stdin",
+                    Box::new(io::stdin()) as Box<dyn io::Read + Send>,
+                ),
+            };
             graph.add(
-                InputFastqOp::from_interleaved_reader(io::stdin(), input_lane_count).map_err(
-                    |source| SeqprocError::FastqInput {
-                        context: "interleaved stdin",
-                        source,
-                    },
-                )?,
+                InputFastqOp::from_interleaved_reader(reader, input_lane_count)
+                    .map_err(|source| SeqprocError::FastqInput { context, source })?,
             );
         } else {
             let files = sources
@@ -892,9 +1138,14 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
                 source,
             })?);
         }
-    } else if stdin_sources > 0 {
+    } else if stream_sources > 0 {
         if input_lanes.iter().any(|lane| lane.shards.len() != 1) {
-            return Err(InputTopologyError::StdinWithShards.into());
+            let error = if stdin_sources > 0 {
+                InputTopologyError::StdinWithShards
+            } else {
+                InputTopologyError::ReaderWithShards
+            };
+            return Err(error.into());
         }
         let readers = input_lanes
             .iter()
@@ -907,6 +1158,9 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
                         source,
                     }),
                 InputSource::Stdin => Ok(Box::new(io::stdin()) as Box<dyn io::Read + Send>),
+                InputSource::Reader(reader) => reader
+                    .take()
+                    .ok_or_else(|| InputTopologyError::ReaderAlreadyConsumed.into()),
             })
             .collect::<SeqprocResult<Vec<_>>>()?;
         graph.add(InputFastqOp::from_readers(readers).map_err(|source| {
@@ -961,7 +1215,9 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
         compiled_data.interpret_with_resources(&mut graph, &resolved_resources)?;
     }
 
-    if let Some(demux) = &config.demux {
+    if let Some(install_batch_output) = batch_output {
+        install_batch_output(&mut graph, output_arity)?;
+    } else if let Some(demux) = &config.demux {
         demux.add_lookup_op(&mut graph)?;
         std::fs::create_dir_all(&demux.output_dir).map_err(|source| SeqprocError::Io {
             operation: "create demultiplexing output directory",
@@ -1011,7 +1267,7 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     let compressed_output = primary_targets.iter().any(|target| match target {
         OutputTarget::Path(path) => path_is_gzip(path),
         OutputTarget::Stdout => config.stdout_gzip,
-        OutputTarget::Discard => false,
+        OutputTarget::Discard | OutputTarget::Writer(_) => false,
     });
     let fixed_buffer_bytes = usize::from(config.parallel_gzip_stream)
         .saturating_mul(effective_gzip_threads)
@@ -1053,85 +1309,20 @@ pub fn run(config: RunConfig, compiled_data: CompiledData) -> SeqprocResult<RunR
     if let Some(batch_size) = config.batch_size {
         execution_request.pipeline.batch_size = batch_size;
     }
-    let planned = graph.try_run_planned(execution_request).map_err(|source| {
-        if is_fastq_input_error(&source) {
-            return SeqprocError::FastqInput {
-                context: "runtime",
-                source,
-            };
-        }
-        if matches!(
-            &source,
-            antisequence::errors::Error::InvalidPipelineConfig(_)
-                | antisequence::errors::Error::InvalidPipelineGraph(_)
-        ) {
-            return SeqprocError::ExecutionPlanning { source };
-        }
-        if is_stdout_broken_pipe_error(&source) {
-            return SeqprocError::StdoutBrokenPipe {
-                operation: "FASTQ output",
-            };
-        }
-        SeqprocError::GraphExecution { source }
-    })?;
-    let execution_plan = planned.plan;
-    let pipeline = planned.pipeline;
 
-    let statistics = statistics_level.is_enabled().then(|| {
-        statistics_from_graph(
-            &graph,
-            statistics_level,
-            config.call.clone(),
-            config.geometry_digest.clone(),
-            RuntimeProvenance {
-                config: &config,
-                gzip_compression_threads: effective_gzip_threads,
-                optimization: &optimization,
-                execution_plan: &execution_plan,
-                resources: resolved_resources.report(),
-                input_topology: &input_topology,
-                input_layout,
-                input_arity: input_lane_count,
-                output_arity,
-                output_topology: &reported_output_topology,
-            },
-        )
-    });
-    Ok(RunReport {
-        build: build_provenance(),
-        effective_threads: config.threads,
-        ordered_output: config.preserve_order || config.threads == 1,
+    Ok(PreparedRun {
+        config,
+        graph,
+        execution_request,
+        optimization,
+        resolved_resources,
+        effective_gzip_threads,
         statistics_level,
-        gzip_compression_level: config.gzip_level,
-        parallel_gzip_members: config.parallel_gzip,
-        parallel_gzip_stream: config.parallel_gzip_stream,
-        gzip_compression_threads: effective_gzip_threads,
-        gzip_block_size: config.gzip_block_size,
-        gzip_input_backend: if config.accelerated_gzip_input {
-            "rapidgzip-core".to_owned()
-        } else {
-            "needletail-auto".to_owned()
-        },
-        gzip_input_threads: if config.accelerated_gzip_input {
-            config.gzip_input_threads
-        } else {
-            1
-        },
-        gzip_input_chunk_size: if config.accelerated_gzip_input {
-            config.gzip_input_chunk_size
-        } else {
-            0
-        },
-        graph_optimization: optimization,
-        execution_plan,
-        resources: resolved_resources.report().clone(),
         input_topology,
-        input_layout: input_layout.to_owned(),
-        input_arity: input_lane_count,
+        input_layout,
+        input_lane_count,
         output_arity,
-        output_topology: reported_output_topology,
-        pipeline,
-        statistics,
+        reported_output_topology,
     })
 }
 
@@ -1287,7 +1478,7 @@ fn statistics_from_graph(
     }
 
     SeqprocStats {
-        schema_version: "1.13.0".to_owned(),
+        schema_version: "1.14.0".to_owned(),
         seqproc_version: env!("CARGO_PKG_VERSION").to_owned(),
         build: build_provenance(),
         statistics_level,
@@ -1841,7 +2032,7 @@ fn interpret_to_pipes(
     }
 
     Ok(SeqprocStats {
-        schema_version: "1.13.0".to_string(),
+        schema_version: "1.14.0".to_string(),
         seqproc_version: env!("CARGO_PKG_VERSION").to_string(),
         build: build_provenance(),
         statistics_level: StatisticsLevel::Detailed,
@@ -2326,7 +2517,7 @@ mod tests {
     #[test]
     fn test_seqproc_stats_serialization() {
         let stats = SeqprocStats {
-            schema_version: "1.13.0".to_string(),
+            schema_version: "1.14.0".to_string(),
             seqproc_version: "0.1.0".to_string(),
             build: build_provenance(),
             statistics_level: StatisticsLevel::Detailed,
