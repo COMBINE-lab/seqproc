@@ -15,7 +15,7 @@ include = [
     "/tests/**",
     "/benches/**",
     "/schemas/README.md",
-    "/schemas/seqproc-summary-1.13.0.schema.json",
+    "/schemas/seqproc-summary-1.14.0.schema.json",
     "/Cargo.toml",
     "/Cargo.lock",
     "/README.md",
@@ -46,7 +46,7 @@ name = "seqproc"
 path = "src/bin/bin.rs"
 
 [dependencies]
-antisequence = { version = "0.1.0", default-features = false, features = ["accelerated-gzip"] }
+antisequence = { version = "0.1.1", default-features = false, features = ["accelerated-gzip"] }
 seqproc-seqspec-import = { version = "0.1.0", path = "crates/seqproc-seqspec-import" }
 rustc-hash = "1.1.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }

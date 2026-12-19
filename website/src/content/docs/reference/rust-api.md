@@ -56,6 +56,71 @@ let config = RunConfig::new("unused")
 Only configurations that contain a stream use the reader/writer-backed graph
 nodes. Path-only configurations retain the existing optimized file operators.
 
+### In-process streams
+
+An embedding program can supply its own endpoints instead of paths or the
+standard streams. `InputSource::reader` accepts any `Read + Send + 'static`
+and `OutputTarget::writer` any `Write + Send + 'static`, and they can be mixed
+freely with paths:
+
+```rust
+# use seqproc::execute::{compile_geom_typed, run, RunConfig};
+# use seqproc::io_config::{InputLane, OutputTarget};
+let compiled = compile_geom_typed("1{b<bc>[16]u<umi>[12]x:}2{r<bio>:} -> 1{<bc><umi>} 2{<bio>}")?;
+let (barcode_reader, barcode_writer) = std::io::pipe()?;
+let (bio_reader, bio_writer) = std::io::pipe()?;
+// Hand `barcode_reader` and `bio_reader` to the consumer before calling `run`.
+# drop((barcode_reader, bio_reader));
+let config = RunConfig::new("unused")
+    .with_input_lanes([
+        InputLane::new(["reads_R1.part1.fastq.gz", "reads_R1.part2.fastq.gz"]),
+        InputLane::new(["reads_R2.part1.fastq.gz", "reads_R2.part2.fastq.gz"]),
+    ])
+    .with_outputs([
+        OutputTarget::writer(barcode_writer),
+        OutputTarget::writer(bio_writer),
+    ]);
+let report = run(config, compiled)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- `run` blocks until the input is exhausted, so a consumer of pipe-backed
+  writers must already be reading on another thread or in another process.
+- Writers receive uncompressed FASTQ. They are flushed and dropped before
+  `run` returns, which is what signals end-of-file to a pipe consumer.
+  Parallel gzip output modes are rejected for writer targets.
+- Readers may carry plain or gzip FASTQ; compression is detected from the
+  leading bytes, as for stdin. Like stdin, a reader must be the only shard in
+  its lane, and accelerated gzip input is rejected.
+- Stream handles are cloneable so `RunConfig` stays `Clone`, but each stream is
+  single-use. Reusing one returns `InputTopologyError::ReaderAlreadyConsumed`
+  or `OutputTopologyError::WriterAlreadyConsumed`.
+- Output lanes of one fragment are written together, and order across
+  fragments follows the usual rules: input order with one thread or
+  `preserve_order`, otherwise unordered.
+
+### Synchronized in-memory batches
+
+When an embedding program wants transformed reads directly in memory — without
+formatting or re-parsing FASTQ — `seqproc::batch` provides two parallel APIs:
+
+- **`execute::start_batch_stream(config, compiled, BatchStreamConfig)`** returns
+  a thread-safe `BatchStream`. Multiple downstream consumer threads (including
+  scoped threads borrowing non-`'static` state) can pull lockstep-paired
+  `TransformedBatch` values concurrently via `BatchStream::next_batch` and
+  return them via `BatchStream::recycle` to reuse flat per-lane byte buffers.
+  By default, only sequences are copied (`include_names = false`,
+  `include_quals = false`).
+- **`execute::run_with_batch_consumer(config, compiled, consumer)`** executes a
+  `BatchConsumer` (`Clone + Send + 'static`) directly inside `seqproc`'s worker
+  threads on zero-copy `TransformedBatchView` slices, calling
+  `on_worker_finish` on every active worker clone before returning `RunReport`.
+
+Both APIs require primary FASTQ outputs and demultiplexing to be unset on
+`RunConfig` (conflicting settings return
+`OutputTopologyError::BatchOutputConflict`). Unassigned outputs and statistics
+remain supported.
+
 `RunConfig::with_interleaved_input` supplies ordered physical shards whose
 records alternate by logical lane. The compiled geometry determines arity;
 callers do not repeat it in the run configuration.

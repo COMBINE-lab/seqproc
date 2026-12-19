@@ -5,6 +5,26 @@ All notable changes to seqproc are documented here. This project follows
 
 ## [Unreleased]
 
+- Add caller-supplied stream endpoints to the Rust API: `InputSource::Reader`
+  and `OutputTarget::Writer` (built with `InputSource::reader` and
+  `OutputTarget::writer`) let `run` read FASTQ from any `Read + Send` and write
+  each output lane to any `Write + Send`, so an embedding program can transform
+  reads without intermediate files.
+- Add synchronized in-memory batch APIs (`seqproc::batch`,
+  `execute::start_batch_stream`, and `execute::run_with_batch_consumer`) so
+  multi-threaded downstream consumers (such as read mappers) can pull owned,
+  lockstep-paired `TransformedBatch` buffers in parallel or run a fused
+  `BatchConsumer` directly on `seqproc` worker threads without FASTQ
+  serialization or re-parsing.
+- Mark `InputSource`, `OutputTarget`, `InputTopologyError`, and
+  `OutputTopologyError` `#[non_exhaustive]` (breaking change for exhaustive
+  matches, targeting 0.2.0).
+- Expose a `baseline-simd` Cargo feature forwarding
+  `antisequence/baseline-simd` so library consumers can select the portable
+  SSE2/NEON matcher floor with `--no-default-features --features baseline-simd`.
+- Summary schema 1.14.0 adds the `reader`, `writer`, and `batch` topology kinds
+  and raises the validated lane-arity cap from 3 to 8 (matching
+  `MAX_INPUT_LANES`).
 - Add conservative `seqproc import seqspec` support for seqspec 0.3/0.4 input
   layouts, with network-free assessment, atomic provenance bundles, exact
   resource verification, a pinned official-corpus compatibility report with
