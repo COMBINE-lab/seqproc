@@ -5,6 +5,40 @@ All notable changes to seqproc are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+- Add caller-supplied stream endpoints to the Rust API: `InputSource::Reader`
+  and `OutputTarget::Writer` (built with `InputSource::reader` and
+  `OutputTarget::writer`) let `run` read FASTQ from any `Read + Send` and write
+  each output lane to any `Write + Send`, so an embedding program can transform
+  reads without intermediate files.
+- Add synchronized in-memory batch APIs (`seqproc::batch`,
+  `execute::start_batch_stream`, and `execute::run_with_batch_consumer`) so
+  multi-threaded downstream consumers (such as read mappers) can pull owned,
+  lockstep-paired `TransformedBatch` buffers in parallel or run a fused
+  `BatchConsumer` directly on `seqproc` worker threads without FASTQ
+  serialization or re-parsing.
+- Mark `InputSource`, `OutputTarget`, `InputTopologyError`, and
+  `OutputTopologyError` `#[non_exhaustive]` (breaking change for exhaustive
+  matches).
+- Upgrade `antisequence` to `0.1.1` (migrating from `needletail 0.5`/`xz2` to
+  `needletail 0.7.4`/`liblzma` and upgrading `rapidgzip-core` to `0.3.2`) so
+  downstream crates linking `needletail 0.7` / `liblzma` no longer hit a
+  `links = "lzma"` conflict.
+- Summary schema 1.14.0 adds the `reader`, `writer`, and `batch` topology kinds
+  and raises the validated lane-arity cap from 3 to 8 (matching
+  `MAX_INPUT_LANES`).
+- Add conservative `seqproc import seqspec` support for seqspec 0.3/0.4 input
+  layouts, with network-free assessment, atomic provenance bundles, exact
+  resource verification, a pinned official-corpus compatibility report with
+  one row per source specification, and emitted compiling EFGDL conversions.
+- Support variable-length, clipped, gzip-compressed, and reverse-oriented
+  onlists natively through explicit EFGDL 2 pattern-boundary, projection, and
+  orientation annotations; legacy geometries retain their prior semantics and
+  pay no feature-path overhead.
+- Increase the bounded FASTQ lane model from three to eight across the parser,
+  CLI, streaming topology, outputs, and unassigned-read routing.
+
 ## [0.1.1] - 2026-08-22
 
 - Restore the declared Rust 1.88 compatibility of the x86-64 CPU-floor
@@ -63,6 +97,7 @@ release.
 - Reproducible multi-platform binary release automation with explicit CPU
   floors.
 
-[Unreleased]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/COMBINE-lab/seqproc/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/COMBINE-lab/seqproc/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/COMBINE-lab/seqproc/releases/tag/v0.1.0

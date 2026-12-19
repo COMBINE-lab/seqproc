@@ -7,7 +7,10 @@ use chumsky::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::{demux::DemuxError, processors::ProcessorError, resources::ResourceError};
+use crate::{
+    demux::DemuxError, processors::ProcessorError, resources::ResourceError,
+    seqspec_import::SeqspecImportError,
+};
 
 pub type SeqprocResult<T> = std::result::Result<T, SeqprocError>;
 
@@ -39,6 +42,7 @@ pub struct GeometryDiagnostic {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum InputTopologyError {
     #[error("at least one FASTQ input lane is required")]
     MissingLanes,
@@ -68,9 +72,20 @@ pub enum InputTopologyError {
     InterleavedStdinWithShards,
     #[error("accelerated gzip input is not available for stdin; gzip stdin is auto-detected")]
     AcceleratedGzipStdin,
+    #[error("a caller-supplied reader must be the only shard in its logical input lane")]
+    ReaderWithShards,
+    #[error("an interleaved caller-supplied reader must be the only shard in its input stream")]
+    InterleavedReaderWithShards,
+    #[error(
+        "accelerated gzip input is not available for caller-supplied readers; gzip is auto-detected"
+    )]
+    AcceleratedGzipReader,
+    #[error("a caller-supplied reader was already consumed by an earlier run")]
+    ReaderAlreadyConsumed,
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OutputTopologyError {
     #[error("at least one primary FASTQ output target must not be discard")]
     MissingPrimaryOutput,
@@ -92,6 +107,12 @@ pub enum OutputTopologyError {
     ParallelGzipStdout,
     #[error("parallel single-stream gzip currently supports fixed primary outputs only")]
     ParallelStreamVariableOutputs,
+    #[error("parallel gzip output is not supported when a lane targets a caller-supplied writer")]
+    ParallelGzipWriter,
+    #[error("a caller-supplied writer was already consumed by an earlier run")]
+    WriterAlreadyConsumed,
+    #[error("batch execution cannot be combined with primary FASTQ outputs or demultiplexing")]
+    BatchOutputConflict,
 }
 
 #[derive(Debug, Error)]
@@ -163,6 +184,8 @@ pub enum SeqprocError {
     },
     #[error(transparent)]
     Demultiplex(#[from] DemuxError),
+    #[error(transparent)]
+    SeqspecImport(#[from] SeqspecImportError),
     #[error("{operation} failed for `{target}`: {source}")]
     Io {
         operation: &'static str,
@@ -188,6 +211,7 @@ impl SeqprocError {
             | Self::InvalidExecutionConfiguration(_)
             | Self::ExecutionPlanning { .. }
             | Self::Demultiplex(_)
+            | Self::SeqspecImport(_)
             | Self::Unsupported(_) => 2,
             Self::FastqInput { .. } => 3,
             Self::StdoutBrokenPipe { .. } => 0,

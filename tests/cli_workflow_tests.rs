@@ -22,7 +22,7 @@ fn gzip_copy(source: &str, destination: &std::path::Path) {
 
 fn assert_current_summary_shape(report: &Value) {
     let schema: Value = serde_json::from_str(include_str!(
-        "../schemas/seqproc-summary-1.13.0.schema.json"
+        "../schemas/seqproc-summary-1.14.0.schema.json"
     ))
     .unwrap();
     assert_eq!(
@@ -33,7 +33,7 @@ fn assert_current_summary_shape(report: &Value) {
     for key in report.as_object().unwrap().keys() {
         assert!(
             properties.contains_key(key),
-            "summary field {key:?} is absent from schema 1.13.0"
+            "summary field {key:?} is absent from schema 1.14.0"
         );
     }
     for required in schema["required"].as_array().unwrap() {
@@ -45,7 +45,7 @@ fn assert_current_summary_shape(report: &Value) {
     }
     let validator = jsonschema::validator_for(&schema).expect("summary schema must be valid");
     if let Err(error) = validator.validate(report) {
-        panic!("summary does not validate against schema 1.13.0: {error}");
+        panic!("summary does not validate against schema 1.14.0: {error}");
     }
 }
 
@@ -443,7 +443,7 @@ fn summary_mode_uses_the_same_processing_pipeline() {
 
     let report: Value = serde_json::from_slice(&fs::read(summary).unwrap()).unwrap();
     assert_current_summary_shape(&report);
-    assert_eq!(report["schema_version"], "1.13.0");
+    assert_eq!(report["schema_version"], "1.14.0");
     assert_eq!(report["statistics_level"], "detailed");
     assert_eq!(report["gzip_compression_level"], 3);
     assert_eq!(report["parallel_gzip_members"], false);
@@ -1069,7 +1069,7 @@ fn gzip_level_is_validated_and_preserves_fastq_bytes() {
         assert_eq!(decoded, fs::read(plain).unwrap());
     }
     let report: Value = serde_json::from_slice(&fs::read(stream_summary).unwrap()).unwrap();
-    assert_eq!(report["schema_version"], "1.13.0");
+    assert_eq!(report["schema_version"], "1.14.0");
     assert_eq!(report["parallel_gzip_members"], false);
     assert_eq!(report["parallel_gzip_stream"], true);
     assert_eq!(report["gzip_compression_threads"], 2);
@@ -1463,7 +1463,7 @@ fn stdin_stdout_streams_are_clean_typed_and_composable() {
         .success();
     assert_eq!(stdin_to_stdout.get_output().stdout, expected);
     let stderr = String::from_utf8_lossy(&stdin_to_stdout.get_output().stderr);
-    assert!(stderr.contains("\"schema_version\": \"1.13.0\""));
+    assert!(stderr.contains("\"schema_version\": \"1.14.0\""));
     assert!(stderr.contains("\"input_topology\""));
     assert!(stderr.contains("\"stdin\""));
     assert!(stderr.contains("\"stdout\""));
@@ -1753,7 +1753,7 @@ fn three_segment_scatac_paths_cover_shards_streams_interleaving_and_reports() {
     }
     let report: Value = serde_json::from_slice(&fs::read(&separate_summary).unwrap()).unwrap();
     assert_current_summary_shape(&report);
-    assert_eq!(report["schema_version"], "1.13.0");
+    assert_eq!(report["schema_version"], "1.14.0");
     assert_eq!(report["input_layout"], "separate");
     assert_eq!(report["input_arity"], 3);
     assert_eq!(report["output_arity"], 3);
@@ -1872,11 +1872,27 @@ fn three_segment_scatac_paths_cover_shards_streams_interleaving_and_reports() {
         fs::read(&separate_outputs[2]).unwrap()
     );
 
-    let four = directory.path().join("four-lane.geom");
-    fs::write(&four, "1{r:}\n2{r:}\n3{r:}\n4{r:}\n").unwrap();
+    let eight = directory.path().join("eight-lane.geom");
+    fs::write(
+        &eight,
+        "1{r:}\n2{r:}\n3{r:}\n4{r:}\n5{r:}\n6{r:}\n7{r:}\n8{r:}\n",
+    )
+    .unwrap();
     Command::cargo_bin("seqproc")
         .unwrap()
-        .args(["validate", four.to_str().unwrap()])
+        .args(["validate", eight.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let nine = directory.path().join("nine-lane.geom");
+    fs::write(
+        &nine,
+        "1{r:}\n2{r:}\n3{r:}\n4{r:}\n5{r:}\n6{r:}\n7{r:}\n8{r:}\n9{r:}\n",
+    )
+    .unwrap();
+    Command::cargo_bin("seqproc")
+        .unwrap()
+        .args(["validate", nine.to_str().unwrap()])
         .assert()
         .failure();
     Command::cargo_bin("seqproc")
@@ -1892,7 +1908,9 @@ fn three_segment_scatac_paths_cover_shards_streams_interleaving_and_reports() {
         ])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("--read3 requires --read2"));
+        .stderr(predicates::str::contains(
+            "--read2 is missing before a later lane",
+        ));
 }
 
 #[test]

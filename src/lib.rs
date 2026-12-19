@@ -18,6 +18,7 @@
 //! - `geometry`: Geometry file parsing and compilation
 //! - `processors`: Read processing operations
 
+pub mod batch;
 pub mod build_info;
 pub mod demux;
 pub mod error;
@@ -26,6 +27,7 @@ mod geometry;
 pub mod io_config;
 mod processors;
 pub mod resources;
+pub mod seqspec_import;
 
 pub use crate::geometry::*;
 pub use crate::processors::*;

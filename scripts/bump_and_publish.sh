@@ -108,7 +108,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
     die "working tree is not clean; commit or stash existing changes first"
 fi
 ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
-[[ "$ORIGIN_URL" == "https://github.com/COMBINE-lab/seqproc.git" || "$ORIGIN_URL" == "git@github.com:COMBINE-lab/seqproc.git" ]] || \
+[[ "$ORIGIN_URL" == "https://github.com/COMBINE-lab/seqproc.git" || "$ORIGIN_URL" == "https://github.com/COMBINE-lab/seqproc" || "$ORIGIN_URL" == "git@github.com:COMBINE-lab/seqproc.git" ]] || \
     die "origin is not the COMBINE-lab/seqproc GitHub repository"
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$CURRENT_BRANCH" != "main" && "$DRY_RUN" == false ]]; then
@@ -152,20 +152,48 @@ else
     echo "Package is already at $VERSION; no version-bump commit is needed"
 fi
 
-echo "Preflight: cargo package --list"
+IMPORT_MANIFEST="crates/seqproc-seqspec-import/Cargo.toml"
+IMPORT_VERSION=""
+if [[ -f "$IMPORT_MANIFEST" ]]; then
+    IMPORT_VERSION="$(sed -n '/^\[package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' "$IMPORT_MANIFEST" | head -1)"
+fi
+
+crate_is_published() {
+    local name="$1"
+    local ver="$2"
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' -A 'COMBINE-lab-seqproc-release-script' "https://crates.io/api/v1/crates/${name}/${ver}" || true)"
+    [[ "$code" == "200" ]]
+}
+
+if [[ -n "$IMPORT_VERSION" ]]; then
+    echo "Preflight: cargo package -p seqproc-seqspec-import --list"
+    cargo package -p seqproc-seqspec-import --locked --allow-dirty --list >/dev/null
+    echo "Preflight: cargo publish -p seqproc-seqspec-import --dry-run --locked"
+    cargo publish -p seqproc-seqspec-import --dry-run --locked --allow-dirty
+fi
+
+echo "Preflight: cargo package -p seqproc --list"
 if [[ "$DRY_RUN" == true && "$CURRENT_VERSION" != "$VERSION" ]]; then
     echo "Dry-run validates the current package contents; the version rewrite is only printed"
 fi
-cargo package --locked --allow-dirty --list >/dev/null
+cargo package -p seqproc --locked --allow-dirty --list >/dev/null
 
-echo "Preflight: cargo publish --dry-run --locked"
+echo "Preflight: cargo publish -p seqproc --dry-run --locked"
 PUBLISH_CHECK_LOG="$(mktemp "${TMPDIR:-/tmp}/seqproc-publish-check.XXXXXX")"
-if ! cargo publish --dry-run --locked --allow-dirty 2>&1 | tee "$PUBLISH_CHECK_LOG"; then
-    if [[ "$PUBLISH" == false ]] && grep -Eq \
-        'no matching package named [`'\''"]?antisequence|failed to select a version for the requirement [`'\''"]?antisequence' \
+if ! cargo publish -p seqproc --dry-run --locked --allow-dirty 2>&1 | tee "$PUBLISH_CHECK_LOG"; then
+    if grep -Eq \
+        'no matching package named [`'\''"]?(antisequence|seqproc-seqspec-import)|failed to select a version for the requirement [`'\''"]?(antisequence|seqproc-seqspec-import)' \
         "$PUBLISH_CHECK_LOG"; then
-        echo "warning: seqproc's source package is valid, but ANTISEQUENCE 0.1.0 is not yet on crates.io" >&2
-        echo "warning: publish ANTISEQUENCE first; a --publish release treats this as fatal" >&2
+        if [[ "$PUBLISH" == false ]]; then
+            echo "warning: seqproc's source package is valid, but an upstream/workspace dependency is not yet on crates.io" >&2
+            echo "warning: publish ANTISEQUENCE first (and seqproc-seqspec-import is published automatically before seqproc during --publish)" >&2
+        elif grep -Eq 'no matching package named [`'\''"]?seqproc-seqspec-import|failed to select a version for the requirement [`'\''"]?seqproc-seqspec-import' "$PUBLISH_CHECK_LOG"; then
+            echo "note: seqproc-seqspec-import ${IMPORT_VERSION} is not yet on crates.io and will be published first before seqproc" >&2
+        else
+            rm -f "$PUBLISH_CHECK_LOG"
+            die "cargo publish --dry-run failed: required antisequence version is not yet on crates.io"
+        fi
     else
         rm -f "$PUBLISH_CHECK_LOG"
         die "cargo publish --dry-run failed"
@@ -191,7 +219,23 @@ fi
 run git push origin HEAD
 
 if [[ "$PUBLISH" == true ]]; then
-    run cargo publish --locked
+    if [[ -n "$IMPORT_VERSION" ]]; then
+        if crate_is_published "seqproc-seqspec-import" "$IMPORT_VERSION"; then
+            echo "seqproc-seqspec-import ${IMPORT_VERSION} is already published on crates.io; skipping."
+        else
+            run cargo publish -p seqproc-seqspec-import --locked
+            echo "Waiting for crates.io sparse index to propagate seqproc-seqspec-import ${IMPORT_VERSION}..."
+            for _ in $(seq 1 36); do
+                if curl -fsS -A 'COMBINE-lab-seqproc-release-script' \
+                    "https://index.crates.io/se/qp/seqproc-seqspec-import" \
+                    | grep -q "\"vers\":\"${IMPORT_VERSION}\""; then
+                    break
+                fi
+                sleep 5
+            done
+        fi
+    fi
+    run cargo publish -p seqproc --locked
 else
     echo "Skipping crates.io publication; pass --publish to publish v${VERSION}"
 fi
